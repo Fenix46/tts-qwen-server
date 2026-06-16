@@ -8,6 +8,14 @@ l'audio esce a chunk DURANTE la generazione, non a frase finita.
 Il prompt della voce viene PRECALCOLATO all'avvio con create_voice_clone_prompt:
 il campione di riferimento non viene rianalizzato a ogni richiesta.
 
+Concorrenza: i CUDA graph del backend hanno stato per-istanza (self.graph,
+self.static_cache), non globale di processo. Quindi piu' istanze del modello nello
+STESSO processo hanno buffer separati e possono generare in parallelo senza
+corrompersi. Carichiamo un POOL di QWEN_TTS_POOL_SIZE istanze e serviamo ogni
+richiesta con un'istanza presa dal pool (una coda di istanze libere), invece di
+serializzare tutto su un unico lock. Cosi' N chiamate simultanee non si bloccano
+piu' a vicenda (e il client non va piu' in SocketTimeout aspettando il turno).
+
 API:
   POST /synthesize         {"text": "...", "language": "it"}  -> WAV completo (audio/wav)
   POST /synthesize/stream  {"text": "...", "language": "it", "chunk_size": 8}
@@ -24,6 +32,9 @@ Variabili d'ambiente:
   QWEN_TTS_ATTN        attn_implementation (default "sdpa")
   QWEN_TTS_DEVICE      default "cuda"
   QWEN_TTS_CHUNK_SIZE  step del codec per chunk in streaming (default 8 ~ 667ms)
+  QWEN_TTS_POOL_SIZE   numero di istanze del modello caricate (default 2). Ogni
+                       istanza serve una chiamata alla volta; N istanze = N
+                       chiamate in parallelo. Limitato da VRAM/GPU.
 
 Avvio:  uvicorn server:app --host 0.0.0.0 --port 8021
 """
@@ -34,6 +45,7 @@ import os
 import queue
 import threading
 import time
+from contextlib import asynccontextmanager
 
 import numpy as np
 import soundfile as sf
@@ -51,6 +63,7 @@ DEFAULT_LANGUAGE = os.environ.get("QWEN_TTS_LANGUAGE", "Italian")
 ATTN_IMPL = os.environ.get("QWEN_TTS_ATTN", "sdpa")
 DEVICE = os.environ.get("QWEN_TTS_DEVICE", "cuda")
 DEFAULT_CHUNK_SIZE = int(os.environ.get("QWEN_TTS_CHUNK_SIZE", "8"))
+POOL_SIZE = max(1, int(os.environ.get("QWEN_TTS_POOL_SIZE", "2")))
 
 # Codici brevi -> nomi lingua del modello.
 LANGUAGE_MAP = {
@@ -59,13 +72,14 @@ LANGUAGE_MAP = {
     "ja": "Japanese", "ko": "Korean",
 }
 
-app = FastAPI(title="Qwen3-TTS server (faster-qwen3-tts, streaming)")
-_model = None
-_voice_prompt = None
+app = FastAPI(title="Qwen3-TTS server (faster-qwen3-tts, streaming, pool)")
+
+# Pool di istanze: ognuna e' {"model", "voice_prompt"}. `_pool` contiene le
+# istanze LIBERE; una richiesta ne preleva una e la rimette al termine. Il
+# sample rate e' identico per tutte.
+_instances: list = []
+_pool: "asyncio.Queue" = None  # creata allo startup, dentro l'event loop
 _sample_rate = None
-# Una sola inferenza alla volta: GPU condivisa con Whisper e CUDA graphs con
-# stato interno non rientrante. In streaming il lock copre TUTTA la generazione.
-_lock = asyncio.Lock()
 
 
 class SynthesizeRequest(BaseModel):
@@ -95,9 +109,62 @@ def _to_pcm16(audio) -> bytes:
     return (a * 32767.0).astype(np.int16).tobytes()
 
 
+@asynccontextmanager
+async def _acquire_instance():
+    """Preleva un'istanza dal pool e la rimette SEMPRE, anche su errore o
+    GeneratorExit (client disconnesso). Sostituisce il vecchio lock globale."""
+    inst = await _pool.get()
+    try:
+        yield inst
+    finally:
+        _pool.put_nowait(inst)
+
+
+def _build_instance(index: int) -> dict:
+    """Carica una singola istanza del modello, precalcola il prompt voce e cattura
+    i CUDA graph col warm-up. Chiamata POOL_SIZE volte allo startup."""
+    global _sample_rate
+    import torch
+    from faster_qwen3_tts import FasterQwen3TTS
+
+    t0 = time.monotonic()
+    logger.info("[istanza %d/%d] Carico %s su %s (attn=%s)...",
+                index + 1, POOL_SIZE, MODEL_ID, DEVICE, ATTN_IMPL)
+    model = FasterQwen3TTS.from_pretrained(
+        MODEL_ID,
+        device=DEVICE,
+        dtype=torch.bfloat16,
+        attn_implementation=ATTN_IMPL,
+    )
+    logger.info("[istanza %d/%d] Modello caricato in %.1fs.", index + 1, POOL_SIZE, time.monotonic() - t0)
+
+    # Prompt voce precalcolato: da qui in poi le richieste non rianalizzano il campione.
+    t0 = time.monotonic()
+    voice_prompt = model.model.create_voice_clone_prompt(ref_audio=REF_AUDIO, ref_text=REF_TEXT)
+    logger.info("[istanza %d/%d] Prompt voce precalcolato da %s in %.1fs.",
+                index + 1, POOL_SIZE, REF_AUDIO, time.monotonic() - t0)
+
+    # Warm-up in streaming: la prima generazione cattura i CUDA graph (costosa) di
+    # QUESTA istanza; meglio pagarla ora che sulla prima frase di una chiamata vera.
+    t0 = time.monotonic()
+    n_chunks = 0
+    for _audio, sr, _timing in model.generate_voice_clone_streaming(
+        text="Pronto, sono l'assistente vocale.",
+        language=DEFAULT_LANGUAGE,
+        voice_clone_prompt=voice_prompt,
+        chunk_size=DEFAULT_CHUNK_SIZE,
+    ):
+        _sample_rate = sr
+        n_chunks += 1
+    logger.info("[istanza %d/%d] Warm-up streaming in %.1fs (%d chunk, %d Hz).",
+                index + 1, POOL_SIZE, time.monotonic() - t0, n_chunks, _sample_rate)
+
+    return {"model": model, "voice_prompt": voice_prompt}
+
+
 @app.on_event("startup")
-def load_model():
-    global _model, _voice_prompt, _sample_rate
+async def load_models():
+    global _pool
     if not REF_AUDIO or not REF_TEXT:
         raise RuntimeError(
             "Configurare QWEN_TTS_REF_AUDIO (wav 3-10s della voce) e "
@@ -105,39 +172,18 @@ def load_model():
         )
     if not os.path.exists(REF_AUDIO):
         raise RuntimeError(f"Campione voce non trovato: {REF_AUDIO}")
-    import torch
-    from faster_qwen3_tts import FasterQwen3TTS
 
-    t0 = time.monotonic()
-    logger.info("Carico %s su %s (attn=%s)...", MODEL_ID, DEVICE, ATTN_IMPL)
-    _model = FasterQwen3TTS.from_pretrained(
-        MODEL_ID,
-        device=DEVICE,
-        dtype=torch.bfloat16,
-        attn_implementation=ATTN_IMPL,
-    )
-    logger.info("Modello caricato in %.1fs.", time.monotonic() - t0)
-
-    # Prompt voce precalcolato: da qui in poi le richieste non rianalizzano il campione.
-    t0 = time.monotonic()
-    _voice_prompt = _model.model.create_voice_clone_prompt(ref_audio=REF_AUDIO, ref_text=REF_TEXT)
-    logger.info("Prompt voce precalcolato da %s in %.1fs.", REF_AUDIO, time.monotonic() - t0)
-
-    # Warm-up in streaming: la prima generazione cattura i CUDA graphs (costosa);
-    # meglio pagarla ora che sulla prima frase di una chiamata vera.
-    t0 = time.monotonic()
-    n_chunks = 0
-    for _audio, sr, _timing in _model.generate_voice_clone_streaming(
-        text="Pronto, sono l'assistente vocale.",
-        language=DEFAULT_LANGUAGE,
-        voice_clone_prompt=_voice_prompt,
-        chunk_size=DEFAULT_CHUNK_SIZE,
-    ):
-        _sample_rate = sr
-        n_chunks += 1
+    _pool = asyncio.Queue()
+    t_all = time.monotonic()
+    for i in range(POOL_SIZE):
+        # Il caricamento blocca (GPU + I/O): fuori dall'event loop con to_thread,
+        # cosi' lo startup non monopolizza il loop.
+        inst = await asyncio.to_thread(_build_instance, i)
+        _instances.append(inst)
+        _pool.put_nowait(inst)
     logger.info(
-        "Warm-up streaming completato in %.1fs (%d chunk, %d Hz). Server pronto.",
-        time.monotonic() - t0, n_chunks, _sample_rate,
+        "Server pronto: %d istanze nel pool, %d Hz, %.1fs totali.",
+        len(_instances), _sample_rate, time.monotonic() - t_all,
     )
 
 
@@ -147,7 +193,7 @@ async def synthesize_stream(req: SynthesizeRequest):
     text = req.text.strip()
     if not text:
         raise HTTPException(status_code=400, detail="testo vuoto")
-    if _model is None:
+    if not _instances:
         raise HTTPException(status_code=503, detail="modello in caricamento")
     language = _resolve_language(req.language)
     chunk_size = req.chunk_size if req.chunk_size > 0 else DEFAULT_CHUNK_SIZE
@@ -158,12 +204,12 @@ async def synthesize_stream(req: SynthesizeRequest):
     out_q: "queue.Queue" = queue.Queue(maxsize=8)
     cancel = threading.Event()
 
-    def producer():
+    def producer(model, voice_prompt):
         try:
-            for audio, _sr, _timing in _model.generate_voice_clone_streaming(
+            for audio, _sr, _timing in model.generate_voice_clone_streaming(
                 text=text,
                 language=language,
-                voice_clone_prompt=_voice_prompt,
+                voice_clone_prompt=voice_prompt,
                 chunk_size=chunk_size,
             ):
                 pcm = _to_pcm16(audio)
@@ -181,37 +227,58 @@ async def synthesize_stream(req: SynthesizeRequest):
             if not cancel.is_set():
                 out_q.put(("error", str(e)))
 
+    # Si preleva l'istanza dal pool QUI, prima di restituire la response: se la
+    # prendessimo dentro il generatore del body, su disconnessione del client il
+    # `finally` potrebbe non girare e l'istanza non tornerebbe mai nel pool ->
+    # pool esaurito e richieste appese per sempre.
+    inst = await _pool.get()
+    thread = threading.Thread(
+        target=producer, args=(inst["model"], inst["voice_prompt"]), daemon=True
+    )
+    thread.start()
+
     async def body():
         t0 = time.monotonic()
         sent = 0
         first = None
-        async with _lock:
-            thread = threading.Thread(target=producer, daemon=True)
-            thread.start()
-            try:
-                while True:
-                    kind, payload = await asyncio.to_thread(out_q.get)
-                    if kind == "data":
-                        if first is None:
-                            first = time.monotonic()
-                        sent += len(payload)
-                        yield payload
-                    elif kind == "end":
+        try:
+            while True:
+                # get con timeout in loop: cosi' e' interrompibile. Un get bloccante
+                # in to_thread non sarebbe cancellabile e terrebbe appeso il thread
+                # (e quindi l'istanza) se il client si disconnette a meta' stream.
+                try:
+                    kind, payload = await asyncio.to_thread(out_q.get, True, 0.5)
+                except queue.Empty:
+                    if cancel.is_set():
                         break
-                    else:  # error
-                        # Header gia' inviati: non si puo' piu' cambiare lo status,
-                        # si tronca lo stream (il client fa retry/fallback).
-                        raise RuntimeError(payload)
-            finally:
-                cancel.set()
-                await asyncio.to_thread(thread.join)
-                if sent:
-                    logger.info(
-                        "Stream: %.1fs audio (%d Hz), primo chunk in %.2fs, totale %.2fs: '%s'",
-                        sent / 2 / _sample_rate, _sample_rate,
-                        (first - t0) if first else -1.0,
-                        time.monotonic() - t0, text[:60],
-                    )
+                    continue
+                if kind == "data":
+                    if first is None:
+                        first = time.monotonic()
+                    sent += len(payload)
+                    yield payload
+                elif kind == "end":
+                    break
+                else:  # error
+                    # Header gia' inviati: non si puo' piu' cambiare lo status,
+                    # si tronca lo stream (il client fa retry/fallback).
+                    raise RuntimeError(payload)
+        finally:
+            # Gira sia a stream esaurito sia su GeneratorExit (client disconnesso):
+            # ferma la GPU, attende il thread con timeout (non blocca in eterno se
+            # il producer e' incagliato) e rende SEMPRE l'istanza al pool.
+            cancel.set()
+            await asyncio.to_thread(thread.join, 5.0)
+            if thread.is_alive():
+                logger.warning("Producer TTS non terminato entro 5s: '%s'", text[:60])
+            _pool.put_nowait(inst)
+            if sent:
+                logger.info(
+                    "Stream: %.1fs audio (%d Hz), primo chunk in %.2fs, totale %.2fs: '%s'",
+                    sent / 2 / _sample_rate, _sample_rate,
+                    (first - t0) if first else -1.0,
+                    time.monotonic() - t0, text[:60],
+                )
 
     return StreamingResponse(
         body(),
@@ -223,11 +290,11 @@ async def synthesize_stream(req: SynthesizeRequest):
     )
 
 
-def _synthesize(text: str, language: str):
-    wavs, sr = _model.generate_voice_clone(
+def _synthesize(model, voice_prompt, text: str, language: str):
+    wavs, sr = model.generate_voice_clone(
         text=text,
         language=language,
-        voice_clone_prompt=_voice_prompt,
+        voice_clone_prompt=voice_prompt,
     )
     return wavs[0], sr
 
@@ -238,14 +305,16 @@ async def synthesize(req: SynthesizeRequest):
     text = req.text.strip()
     if not text:
         raise HTTPException(status_code=400, detail="testo vuoto")
-    if _model is None:
+    if not _instances:
         raise HTTPException(status_code=503, detail="modello in caricamento")
     language = _resolve_language(req.language)
 
     t0 = time.monotonic()
-    async with _lock:
+    async with _acquire_instance() as inst:
         try:
-            wav, sr = await asyncio.to_thread(_synthesize, text, language)
+            wav, sr = await asyncio.to_thread(
+                _synthesize, inst["model"], inst["voice_prompt"], text, language
+            )
         except Exception as e:
             logger.exception("Sintesi fallita per: '%s'", text[:80])
             raise HTTPException(status_code=500, detail=str(e))
@@ -261,7 +330,12 @@ async def synthesize(req: SynthesizeRequest):
 
 @app.get("/health")
 async def health():
-    return {"status": "ok" if _model is not None else "loading", "model": MODEL_ID, "streaming": True}
+    return {
+        "status": "ok" if _instances else "loading",
+        "model": MODEL_ID,
+        "pool_size": len(_instances),
+        "streaming": True,
+    }
 
 
 @app.get("/info")
@@ -271,6 +345,7 @@ async def info():
         "sample_rate": _sample_rate,
         "default_language": DEFAULT_LANGUAGE,
         "default_chunk_size": DEFAULT_CHUNK_SIZE,
+        "pool_size": len(_instances),
         "languages": sorted(LANGUAGE_MAP.values()),
         "streaming": True,
     }

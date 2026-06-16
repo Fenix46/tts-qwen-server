@@ -12,6 +12,7 @@ services:
       - QWEN_TTS_LANGUAGE=Italian
       - QWEN_TTS_ATTN=sdpa
       - QWEN_TTS_CHUNK_SIZE=${QWEN_TTS_CHUNK_SIZE:-8}
+      - QWEN_TTS_POOL_SIZE=${QWEN_TTS_POOL_SIZE:-2}
     volumes:
       - ./voices:/voices:ro
       - hf-cache:/root/.cache/huggingface
