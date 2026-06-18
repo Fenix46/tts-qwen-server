@@ -109,11 +109,29 @@ def _to_pcm16(audio) -> bytes:
     return (a * 32767.0).astype(np.int16).tobytes()
 
 
+# Tempo massimo di attesa per un'istanza libera. Oltre questo si risponde 503
+# invece di restare appesi: se TUTTE le istanze sono occupate cosi' a lungo,
+# o c'e' troppo carico o c'e' una perdita di istanze -> meglio un errore visibile.
+ACQUIRE_TIMEOUT = float(os.environ.get("QWEN_TTS_ACQUIRE_TIMEOUT", "30"))
+
+
+async def _get_instance():
+    """Preleva un'istanza dal pool, ma NON aspetta all'infinito: se entro
+    ACQUIRE_TIMEOUT non se ne libera una, solleva 503. Cosi' un eventuale pool
+    esaurito diventa un errore visibile invece di un server piantato in silenzio."""
+    try:
+        return await asyncio.wait_for(_pool.get(), timeout=ACQUIRE_TIMEOUT)
+    except asyncio.TimeoutError:
+        logger.error("Nessuna istanza libera entro %.0fs (free=%d/%d): pool saturo o perso.",
+                     ACQUIRE_TIMEOUT, _pool.qsize(), POOL_SIZE)
+        raise HTTPException(status_code=503, detail="server occupato, riprovare")
+
+
 @asynccontextmanager
 async def _acquire_instance():
     """Preleva un'istanza dal pool e la rimette SEMPRE, anche su errore o
     GeneratorExit (client disconnesso). Sostituisce il vecchio lock globale."""
-    inst = await _pool.get()
+    inst = await _get_instance()
     try:
         yield inst
     finally:
@@ -227,11 +245,24 @@ async def synthesize_stream(req: SynthesizeRequest):
             if not cancel.is_set():
                 out_q.put(("error", str(e)))
 
-    # Si preleva l'istanza dal pool QUI, prima di restituire la response: se la
-    # prendessimo dentro il generatore del body, su disconnessione del client il
-    # `finally` potrebbe non girare e l'istanza non tornerebbe mai nel pool ->
-    # pool esaurito e richieste appese per sempre.
-    inst = await _pool.get()
+    # Si preleva l'istanza dal pool QUI, prima di restituire la response.
+    # ATTENZIONE: il rilascio dell'istanza NON puo' vivere dentro body(): se il
+    # client si disconnette tra questo get e l'inizio dell'iterazione della
+    # StreamingResponse, Starlette non avvia mai body() e quindi il suo finally
+    # non gira -> l'istanza non torna nel pool -> dopo POOL_SIZE volte _pool.get()
+    # qui sopra blocca per sempre (server "piantato" silenzioso). Per questo il
+    # release e' avvolto in una struttura che gira SEMPRE: o lo fa body() quando
+    # parte, oppure lo fa il guard sottostante se body() non parte mai.
+    inst = await _get_instance()
+    released = threading.Event()
+
+    def release_instance():
+        # Idempotente: chiamabile sia da body() sia dal guard senza doppio put.
+        if not released.is_set():
+            released.set()
+            cancel.set()
+            _pool.put_nowait(inst)
+
     thread = threading.Thread(
         target=producer, args=(inst["model"], inst["voice_prompt"]), daemon=True
     )
@@ -266,21 +297,20 @@ async def synthesize_stream(req: SynthesizeRequest):
         finally:
             # Gira sia a stream esaurito sia su GeneratorExit (client disconnesso):
             # ferma la GPU, attende il thread con timeout (non blocca in eterno se
-            # il producer e' incagliato) e rende SEMPRE l'istanza al pool.
+            # il producer e' incagliato) e rende l'istanza al pool (idempotente).
             cancel.set()
             await asyncio.to_thread(thread.join, 5.0)
             if thread.is_alive():
                 logger.warning("Producer TTS non terminato entro 5s: '%s'", text[:60])
-            _pool.put_nowait(inst)
-            if sent:
-                logger.info(
-                    "Stream: %.1fs audio (%d Hz), primo chunk in %.2fs, totale %.2fs: '%s'",
-                    sent / 2 / _sample_rate, _sample_rate,
-                    (first - t0) if first else -1.0,
-                    time.monotonic() - t0, text[:60],
-                )
+            release_instance()
+            logger.info(
+                "Stream chiuso (free=%d/%d): %.1fs audio, primo chunk in %.2fs, totale %.2fs: '%s'",
+                _pool.qsize(), POOL_SIZE,
+                sent / 2 / _sample_rate, (first - t0) if first else -1.0,
+                time.monotonic() - t0, text[:60],
+            )
 
-    return StreamingResponse(
+    response = StreamingResponse(
         body(),
         media_type="application/octet-stream",
         headers={
@@ -288,6 +318,21 @@ async def synthesize_stream(req: SynthesizeRequest):
             "X-Audio-Format": "pcm_s16le_mono",
         },
     )
+
+    # Rete di sicurezza: se body() non viene mai iterato (client gia' sparito
+    # quando la response e' pronta), questo callback rilascia comunque l'istanza.
+    # release_instance e' idempotente, quindi non confligge col finally di body().
+    async def _guard():
+        try:
+            await asyncio.sleep(15)
+            if not released.is_set():
+                logger.warning("body() non avviato entro 15s: rilascio istanza di guardia.")
+                release_instance()
+        except asyncio.CancelledError:
+            pass
+
+    asyncio.ensure_future(_guard())
+    return response
 
 
 def _synthesize(model, voice_prompt, text: str, language: str):
